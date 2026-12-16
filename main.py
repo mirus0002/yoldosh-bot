@@ -43,7 +43,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("yoldosh_taxi")
 
-BOT_TOKEN = os.getenv("8958743093:AAHiGuMRP3liWFWq8t6aIu0Kx3vKLqq5fW4", "").strip()
+BOT_TOKEN = os.getenv("8958743093:AAHxZZymHRxFjXp2xEQcnw_bMzqOiOIFov0", "").strip()
 ADMIN_ID = int(os.getenv("7543501900", "0").strip() or "0")
 ADMIN_PASSWORD = os.getenv("2009mmmm", "").strip()
 DB_PATH = os.getenv("DB_PATH", "yoldosh_taxi_production.db").strip()
