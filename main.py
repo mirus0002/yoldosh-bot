@@ -43,9 +43,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("yoldosh_taxi")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0").strip() or "0")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
+BOT_TOKEN = os.getenv("8958743093:AAHiGuMRP3liWFWq8t6aIu0Kx3vKLqq5fW4", "").strip()
+ADMIN_ID = int(os.getenv("7543501900", "0").strip() or "0")
+ADMIN_PASSWORD = os.getenv("2009mmmm", "").strip()
 DB_PATH = os.getenv("DB_PATH", "yoldosh_taxi_production.db").strip()
 PORT = int(os.getenv("PORT", "8080").strip() or "8080")
 
