@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import html
 import logging
 import os
@@ -152,7 +153,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "btn_passenger_cancel": "❌ Отменить заказ",
         "btn_sos": "🚨 ТРЕВОГА (SOS)",
         "ask_sos": "Опишите ситуацию для экстренного сигнала SOS (или отправьте «Отмена»):",
-        "sos_sent": "Сигнал SOS отправлен администратору и в службу поддержки.",
+        "sos_sent": "Сигнал SOS отправлен администратору.",
         "ask_support": "Напишите ваше сообщение в поддержку:",
         "support_sent": "Ваше сообщение отправлено в поддержку. Мы скоро ответим.",
         "driver_not_verified": (
@@ -315,7 +316,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "btn_passenger_cancel": "❌ Buyurtmani bekor qilish",
         "btn_sos": "🚨 YORDAM (SOS)",
         "ask_sos": "SOS signali uchun vaziyatni qisqacha yozing:",
-        "sos_sent": "SOS signali administrator va qo'llab-quvvatlash xizmatiga yuborildi.",
+        "sos_sent": "SOS signali administratorga yuborildi.",
         "ask_support": "Qo'llab-quvvatlash xizmatiga xabaringizni yozing:",
         "support_sent": "Xabaringiz yuborildi. Tez orada javob beramiz.",
         "driver_not_verified": (
@@ -478,7 +479,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "btn_passenger_cancel": "❌ Cancel order",
         "btn_sos": "🚨 EMERGENCY (SOS)",
         "ask_sos": "Describe the emergency for the SOS alert:",
-        "sos_sent": "SOS alert sent to the administrator and support team.",
+        "sos_sent": "SOS alert sent to the administrator.",
         "ask_support": "Write your message to support:",
         "support_sent": "Your message has been sent to support.",
         "driver_not_verified": (
@@ -644,7 +645,8 @@ class AdminStates(StatesGroup):
     waiting_for_broadcast_text = State()
     waiting_for_balance_target = State()
     waiting_for_balance_delta = State()
-
+    waiting_for_dm_target = State()
+    waiting_for_dm_text = State()
 
 # ==============================================================================
 # 4. БАЗА ДАННЫХ (SQLITE + WAL + МИГРАЦИИ)
@@ -839,8 +841,12 @@ async def record_promo_usage(code: str, user_id: int, order_id: int) -> None:
         (code.upper(), user_id, order_id, _now_iso()),
     )
 
+
+async def release_promo_usage_for_order(order_id: int) -> None:
+    await db_execute("DELETE FROM promo_usages WHERE order_id = ?", (order_id,))
+
 # ==============================================================================
-# 5. БЕЗОПАСНАЯ ОТПРАВКА СООБЩЕНИЙ И КЛАВИАТУРЫ
+# 5. БЕЗОПАСНАЯ ОТПРАВКА СООБЩЕНИЙ, УВЕДОМЛЕНИЯ ВЛАДЕЛЬЦУ И КЛАВИАТУРЫ
 # ==============================================================================
 
 async def safe_send_message(
@@ -882,6 +888,12 @@ async def safe_send_message(
             logger.warning("Ошибка отправки сообщения в чат %s: %s", chat_id, exc)
             return False
     return True
+
+
+async def notify_owner_only(bot: Bot, text: str) -> None:
+    """Отправляет служебные уведомления только на ADMIN_ID."""
+    if ADMIN_ID > 0:
+        await safe_send_message(bot, ADMIN_ID, text)
 
 
 def build_lang_keyboard() -> InlineKeyboardMarkup:
@@ -1093,7 +1105,7 @@ async def send_active_trip_card(bot: Bot, chat_id: int, user: dict, order: dict)
 
 
 def is_admin_authenticated(user_id: int) -> bool:
-    if ADMIN_ID <= 0 or user_id != ADMIN_ID:
+    if not ADMIN_PASSWORD or user_id <= 0:
         return False
     exp = admin_sessions.get(user_id, 0.0)
     if time.monotonic() > exp:
@@ -1106,15 +1118,19 @@ def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
+                InlineKeyboardButton(text="📊 Статистика", callback_data="adm_stats"),
+                InlineKeyboardButton(text="👥 Все пользователи", callback_data="adm_users_0"),
+            ],
+            [
+                InlineKeyboardButton(text="✉️ Написать юзеру", callback_data="adm_dm_user"),
+                InlineKeyboardButton(text="📢 Рассылка всем", callback_data="adm_broadcast"),
+            ],
+            [
                 InlineKeyboardButton(text="🎟 Добавить промокод", callback_data="adm_add_promo"),
                 InlineKeyboardButton(text="📋 Список промокодов", callback_data="adm_list_promos"),
             ],
             [
                 InlineKeyboardButton(text="💰 Изменить баланс юзера", callback_data="adm_edit_balance"),
-                InlineKeyboardButton(text="📢 Рассылка всем", callback_data="adm_broadcast"),
-            ],
-            [
-                InlineKeyboardButton(text="📊 Статистика", callback_data="adm_stats"),
                 InlineKeyboardButton(text="💾 Бэкап БД", callback_data="adm_backup"),
             ],
         ]
@@ -1427,7 +1443,7 @@ async def _finalize_order_creation(message: Message, state: FSMContext, bot: Bot
         ),
     )
 
-    if promo_code and discount_pct > 0:
+    if promo_code and discount_pct > 0 and order_id > 0:
         await record_promo_usage(promo_code, user["user_id"], order_id)
 
     await state.clear()
@@ -1448,7 +1464,6 @@ async def _finalize_order_creation(message: Message, state: FSMContext, bot: Bot
     )
     await show_main_menu(bot, message.chat.id, user, prefix_text=summary)
 
-    # Рассылка верифицированным водителям с достаточным балансом
     drivers = await db_fetchall(
         """
         SELECT user_id, lang
@@ -1575,7 +1590,7 @@ async def cb_accept_order(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     now = _now_iso()
-    # Атомарное закрепление заказа за водителем
+
     def _claim() -> bool:
         with _connect_sync() as conn:
             cur = conn.execute(
@@ -1735,7 +1750,11 @@ async def cb_finish_trip(callback: CallbackQuery, state: FSMContext, bot: Bot) -
 
     disc = float(order.get("discount_percent") or 0.0)
     pcode = esc(order.get("promo_code") or "")
-    promo_hint = f"Применён промокод <b>{pcode}</b> (скидка <b>{disc:.0f}%</b>)." if disc > 0 else ""
+    promo_hint = (
+        f"Применён промокод <b>{pcode}</b> (скидка <b>{disc:.0f}%</b> — укажите итоговую сумму с учётом скидки)."
+        if disc > 0
+        else ""
+    )
 
     await state.set_state(DriverStates.waiting_for_trip_price)
     await state.update_data(finishing_order_id=order_id)
@@ -1804,7 +1823,7 @@ async def driver_finish_price(message: Message, state: FSMContext, bot: Bot) -> 
         return
 
     low_bal_warning = ""
-    if new_balance < MIN_BALANCE_TO_ACCEPT:
+    if new_balance < MIN_BALANCE_TO_ACCEPT or new_balance < 0:
         low_bal_warning = (
             f"⚠️ Баланс ниже минимального ({MIN_BALANCE_TO_ACCEPT:,.0f} сум). "
             "Пополните баланс для взятия следующих заказов."
@@ -1872,6 +1891,7 @@ async def cb_passenger_cancel(callback: CallbackQuery, bot: Bot) -> None:
         "UPDATE orders SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND passenger_id = ?",
         (now, order_id, user["user_id"]),
     )
+    await release_promo_usage_for_order(order_id)
     await show_main_menu(
         bot,
         callback.from_user.id,
@@ -1897,6 +1917,7 @@ async def cb_passenger_cancel_yes(callback: CallbackQuery, bot: Bot) -> None:
         """,
         (now, order_id, user["user_id"]),
     )
+    await release_promo_usage_for_order(order_id)
     await show_main_menu(
         bot,
         callback.from_user.id,
@@ -1953,15 +1974,14 @@ async def handle_sos_reason(message: Message, state: FSMContext, bot: Bot) -> No
     oid = int(data.get("sos_order_id") or 0)
     await state.clear()
 
-    if ADMIN_ID > 0:
-        sos_alert = (
-            f"🚨 <b>SOS СИГНАЛ</b>\n"
-            f"От: <b>{esc(user.get('full_name') or '—')}</b> (ID: <code>{user['user_id']}</code>, тел: {esc(user.get('phone') or '—')})\n"
-            f"Заказ: <b>#{oid}</b>\n"
-            f"Причина: <b>{reason}</b>"
-        )
-        await safe_send_message(bot, ADMIN_ID, sos_alert)
-
+    sos_alert = (
+        f"🚨 <b>SOS СИГНАЛ</b>\n"
+        f"От: <b>{esc(user.get('full_name') or '—')}</b> "
+        f"(ID: <code>{user['user_id']}</code>, тел: {esc(user.get('phone') or '—')})\n"
+        f"Заказ: <b>#{oid}</b>\n"
+        f"Причина: <b>{reason}</b>"
+    )
+    await notify_owner_only(bot, sos_alert)
     await show_main_menu(bot, message.chat.id, user, prefix_text=tr(lang, "sos_sent"))
 
 # --- Верификация, пополнение баланса, поддержка, удаление профиля ---
@@ -1999,7 +2019,7 @@ async def handle_verif_photo(message: Message, state: FSMContext, bot: Bot) -> N
         try:
             await bot.send_photo(chat_id=ADMIN_ID, photo=photo_id, caption=caption, reply_markup=kb)
         except Exception as exc:
-            logger.warning("Не удалось отправить фото верификации админу: %s", exc)
+            logger.warning("Не удалось отправить фото верификации на ADMIN_ID: %s", exc)
 
     await show_main_menu(bot, message.chat.id, user, prefix_text=tr(lang, "verif_sent"))
 
@@ -2071,7 +2091,7 @@ async def handle_topup_receipt(message: Message, state: FSMContext, bot: Bot) ->
             elif message.document:
                 await bot.send_document(chat_id=ADMIN_ID, document=message.document.file_id, caption=caption, reply_markup=kb)
         except Exception as exc:
-            logger.warning("Не удалось отправить чек админу: %s", exc)
+            logger.warning("Не удалось отправить чек на ADMIN_ID: %s", exc)
 
     await show_main_menu(bot, message.chat.id, user, prefix_text=tr(lang, "topup_sent", amount=amount))
 
@@ -2090,14 +2110,13 @@ async def handle_support_message(message: Message, state: FSMContext, bot: Bot) 
         return
     txt = esc(message.text.strip()[:1000])
     await state.clear()
-    if ADMIN_ID > 0:
-        await safe_send_message(
-            bot,
-            ADMIN_ID,
-            f"💬 <b>Сообщение в поддержку</b>\n"
-            f"От: <b>{esc(user.get('full_name') or '—')}</b> (ID: <code>{user['user_id']}</code>)\n"
-            f"Текст: {txt}",
-        )
+
+    await notify_owner_only(
+        bot,
+        f"💬 <b>Сообщение в поддержку</b>\n"
+        f"От: <b>{esc(user.get('full_name') or '—')}</b> (ID: <code>{user['user_id']}</code>)\n"
+        f"Текст: {txt}",
+    )
     await show_main_menu(bot, message.chat.id, user, prefix_text=tr(lang, "support_sent"))
 
 
@@ -2282,7 +2301,7 @@ async def handle_main_menu_buttons(message: Message, state: FSMContext, bot: Bot
         await show_main_menu(bot, message.chat.id, user)
 
 # ==============================================================================
-# 7. АДМИН-ПАНЕЛЬ, ПРОМОКОДЫ И БЭКАПЫ БД
+# 7. АДМИН-ПАНЕЛЬ (ВХОД ПО ПАРОЛЮ ДЛЯ ВСЕХ, УВЕДОМЛЕНИЯ ТОЛЬКО НА ADMIN_ID)
 # ==============================================================================
 
 async def send_db_backup_to_admin(bot: Bot, reason: str = "авто-бэкап") -> bool:
@@ -2313,7 +2332,7 @@ async def send_db_backup_to_admin(bot: Bot, reason: str = "авто-бэкап")
         )
         return True
     except Exception as exc:
-        logger.warning("Ошибка отправки бэкапа админу: %s", exc)
+        logger.warning("Ошибка отправки бэкапа на ADMIN_ID: %s", exc)
         return False
     finally:
         if tmp_path.exists():
@@ -2327,11 +2346,17 @@ async def send_db_backup_to_admin(bot: Bot, reason: str = "авто-бэкап")
 async def cmd_admin(message: Message, state: FSMContext, bot: Bot) -> None:
     assert message.from_user is not None
     uid = message.from_user.id
-    if ADMIN_ID <= 0 or uid != ADMIN_ID or not ADMIN_PASSWORD:
+    if not ADMIN_PASSWORD:
+        await safe_send_message(bot, message.chat.id, "⚠️ Пароль администратора (ADMIN_PASSWORD) не задан.")
         return
 
     if is_admin_authenticated(uid):
-        await safe_send_message(bot, message.chat.id, "🛠 <b>Админ-панель Yo'ldosh Taxi</b>", reply_markup=build_admin_panel_keyboard())
+        await safe_send_message(
+            bot,
+            message.chat.id,
+            "🛠 <b>Админ-панель Yo'ldosh Taxi</b>",
+            reply_markup=build_admin_panel_keyboard(),
+        )
         return
 
     now_m = time.monotonic()
@@ -2343,15 +2368,26 @@ async def cmd_admin(message: Message, state: FSMContext, bot: Bot) -> None:
         return
 
     await state.set_state(AdminStates.waiting_for_password)
-    await safe_send_message(bot, message.chat.id, "🔐 Введите пароль администратора:")
+    await safe_send_message(
+        bot,
+        message.chat.id,
+        "🔐 Введите пароль администратора:",
+        reply_markup=build_cancel_only_keyboard("ru"),
+    )
 
 
 @router.message(AdminStates.waiting_for_password)
 async def admin_check_password(message: Message, state: FSMContext, bot: Bot) -> None:
     assert message.from_user is not None
     uid = message.from_user.id
-    if ADMIN_ID <= 0 or uid != ADMIN_ID or not ADMIN_PASSWORD:
+    if not ADMIN_PASSWORD:
         await state.clear()
+        return
+
+    if _is_cancel_cmd(message):
+        await state.clear()
+        user = await upsert_user_basic(uid, message.from_user.username)
+        await show_main_menu(bot, message.chat.id, user, prefix_text="Вход в админ-панель отменён.")
         return
 
     now_m = time.monotonic()
@@ -2364,13 +2400,26 @@ async def admin_check_password(message: Message, state: FSMContext, bot: Bot) ->
     entered = (message.text or "").encode("utf-8")
     expected = ADMIN_PASSWORD.encode("utf-8")
 
-    import hmac
-
     if hmac.compare_digest(entered, expected):
         admin_failed_attempts.pop(uid, None)
         admin_sessions[uid] = now_m + ADMIN_SESSION_TTL_SEC
         await state.clear()
-        await safe_send_message(bot, message.chat.id, "✅ Доступ разрешён.", reply_markup=build_admin_panel_keyboard())
+        logger.info("Пользователь %s вошёл в админ-панель по паролю.", uid)
+
+        await safe_send_message(
+            bot,
+            message.chat.id,
+            "✅ Доступ разрешён.",
+            reply_markup=build_admin_panel_keyboard(),
+        )
+
+        if ADMIN_ID > 0 and uid != ADMIN_ID:
+            uname = f"@{esc(message.from_user.username)}" if message.from_user.username else "без username"
+            await notify_owner_only(
+                bot,
+                f"🔑 Вход в админ-панель по паролю: <b>{esc(message.from_user.full_name)}</b> "
+                f"(ID: <code>{uid}</code>, {uname})",
+            )
     else:
         fails.append(now_m)
         admin_failed_attempts[uid] = fails
@@ -2388,7 +2437,7 @@ async def cmd_backup(message: Message, bot: Bot) -> None:
     if not is_admin_authenticated(message.from_user.id):
         return
     sent = await send_db_backup_to_admin(bot, reason="команда /backup")
-    await safe_send_message(bot, message.chat.id, "✅ Бэкап отправлен." if sent else "❌ Не удалось создать бэкап.")
+    await safe_send_message(bot, message.chat.id, "✅ Бэкап отправлен администратору." if sent else "❌ Не удалось создать бэкап.")
 
 
 @router.message(Command("restore"))
@@ -2443,6 +2492,8 @@ async def cb_admin_verif(callback: CallbackQuery, bot: Bot) -> None:
     if not is_admin_authenticated(callback.from_user.id):
         return
     parts = callback.data.split("_")
+    if len(parts) < 4:
+        return
     decision = parts[2]
     target_uid = int(parts[3])
     ver_val = 1 if decision == "ok" else 0
@@ -2470,6 +2521,8 @@ async def cb_admin_topup(callback: CallbackQuery, bot: Bot) -> None:
     if not is_admin_authenticated(callback.from_user.id):
         return
     parts = callback.data.split("_")
+    if len(parts) < 4:
+        return
     decision = parts[2]
     target_uid = int(parts[3])
     amount = float(parts[4]) if len(parts) > 4 else 0.0
@@ -2487,6 +2540,205 @@ async def cb_admin_topup(callback: CallbackQuery, bot: Bot) -> None:
     else:
         await safe_send_message(bot, target_uid, "❌ Заявка на пополнение баланса отклонена.")
         await safe_send_message(bot, callback.from_user.id, f"❌ Пополнение для {target_uid} отклонено.")
+
+
+@router.callback_query(F.data == "adm_stats")
+async def cb_adm_stats(callback: CallbackQuery, bot: Bot) -> None:
+    await callback.answer()
+    assert callback.from_user is not None
+    if not is_admin_authenticated(callback.from_user.id):
+        await safe_send_message(bot, callback.from_user.id, "🔐 Сначала войдите в админ-панель через /admin.")
+        return
+
+    total_row = await db_fetchone("SELECT COUNT(*) AS c FROM users WHERE is_deleted = 0")
+    pax_row = await db_fetchone(
+        "SELECT COUNT(*) AS c FROM users WHERE is_deleted = 0 AND COALESCE(role, 'passenger') != 'driver'"
+    )
+    drv_row = await db_fetchone(
+        "SELECT COUNT(*) AS c FROM users WHERE is_deleted = 0 AND role = 'driver'"
+    )
+    ver_drv_row = await db_fetchone(
+        "SELECT COUNT(*) AS c FROM users WHERE is_deleted = 0 AND role = 'driver' AND verified = 1"
+    )
+    o_row = await db_fetchone("SELECT COUNT(*) AS c FROM orders")
+    c_row = await db_fetchone(
+        "SELECT COUNT(*) AS c, COALESCE(SUM(commission), 0) AS comm FROM orders WHERE status = 'completed'"
+    )
+
+    stats_text = (
+        "📊 <b>Статистика Yo'ldosh Taxi</b>\n\n"
+        f"👥 Всего пользователей: <b>{(total_row or {}).get('c', 0)}</b>\n"
+        f"🧳 Пассажиров: <b>{(pax_row or {}).get('c', 0)}</b>\n"
+        f"🚕 Водителей: <b>{(drv_row or {}).get('c', 0)}</b> "
+        f"(верифицировано: <b>{(ver_drv_row or {}).get('c', 0)}</b>)\n\n"
+        f"📦 Всего заказов: <b>{(o_row or {}).get('c', 0)}</b>\n"
+        f"✅ Завершено поездок: <b>{(c_row or {}).get('c', 0)}</b>\n"
+        f"💸 Сумма комиссий: <b>{float((c_row or {}).get('comm') or 0.0):,.0f} сум</b>"
+    )
+    await safe_send_message(bot, callback.from_user.id, stats_text, reply_markup=build_admin_panel_keyboard())
+
+
+@router.callback_query(F.data.startswith("adm_users_"))
+async def cb_adm_users_page(callback: CallbackQuery, bot: Bot) -> None:
+    await callback.answer()
+    assert callback.from_user is not None
+    if not is_admin_authenticated(callback.from_user.id):
+        await safe_send_message(bot, callback.from_user.id, "🔐 Сначала войдите в админ-панель через /admin.")
+        return
+
+    page_str = callback.data.removeprefix("adm_users_")
+    page = int(page_str) if page_str.isdigit() else 0
+    page_size = 10
+    offset = page * page_size
+
+    users = await db_fetchall(
+        """
+        SELECT user_id, username, full_name, phone, role, balance, verified
+        FROM users
+        WHERE is_deleted = 0
+        ORDER BY user_id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (page_size, offset),
+    )
+    total_row = await db_fetchone("SELECT COUNT(*) AS c FROM users WHERE is_deleted = 0")
+    total_cnt = int((total_row or {}).get("c") or 0)
+
+    if not users:
+        await safe_send_message(bot, callback.from_user.id, "Пользователей не найдено.", reply_markup=build_admin_panel_keyboard())
+        return
+
+    lines = [f"👥 <b>Пользователи (стр. {page + 1}, всего {total_cnt}):</b>\n"]
+    dm_buttons: list[InlineKeyboardButton] = []
+    for u in users:
+        role_badge = "🚕 Водитель" if u.get("role") == "driver" else "🧳 Пассажир"
+        ver_badge = " ✅" if u.get("role") == "driver" and u.get("verified") else ""
+        uname = f" (@{esc(u['username'])})" if u.get("username") else ""
+        lines.append(
+            f"• <code>{u['user_id']}</code> — <b>{esc(u.get('full_name') or 'Без имени')}</b>{uname}\n"
+            f"  {role_badge}{ver_badge} | Тел: <code>{esc(u.get('phone') or '—')}</code> | "
+            f"Баланс: <b>{float(u.get('balance') or 0.0):,.0f}</b>"
+        )
+        dm_buttons.append(
+            InlineKeyboardButton(text=f"✉️ {u['user_id']}", callback_data=f"adm_dm_to_{u['user_id']}")
+        )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(dm_buttons), 2):
+        rows.append(dm_buttons[i : i + 2])
+
+    paging_row: list[InlineKeyboardButton] = []
+    if page > 0:
+        paging_row.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"adm_users_{page - 1}"))
+    if offset + len(users) < total_cnt:
+        paging_row.append(InlineKeyboardButton(text="Далее ➡️", callback_data=f"adm_users_{page + 1}"))
+    if paging_row:
+        rows.append(paging_row)
+    rows.append([InlineKeyboardButton(text="🛠 В меню админки", callback_data="adm_back_menu")])
+
+    await safe_send_message(bot, callback.from_user.id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data == "adm_back_menu")
+async def cb_adm_back_menu(callback: CallbackQuery, bot: Bot) -> None:
+    await callback.answer()
+    assert callback.from_user is not None
+    if not is_admin_authenticated(callback.from_user.id):
+        return
+    await safe_send_message(bot, callback.from_user.id, "🛠 <b>Админ-панель Yo'ldosh Taxi</b>", reply_markup=build_admin_panel_keyboard())
+
+
+@router.callback_query(F.data == "adm_dm_user")
+async def cb_adm_dm_user(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    await callback.answer()
+    assert callback.from_user is not None
+    if not is_admin_authenticated(callback.from_user.id):
+        await safe_send_message(bot, callback.from_user.id, "🔐 Сначала войдите в админ-панель через /admin.")
+        return
+    await state.set_state(AdminStates.waiting_for_dm_target)
+    await safe_send_message(
+        bot,
+        callback.from_user.id,
+        "Введите Telegram ID пользователя, которому хотите написать личное сообщение:",
+        reply_markup=build_cancel_only_keyboard("ru"),
+    )
+
+
+@router.callback_query(F.data.startswith("adm_dm_to_"))
+async def cb_adm_dm_to_id(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    await callback.answer()
+    assert callback.from_user is not None
+    if not is_admin_authenticated(callback.from_user.id):
+        return
+    target_uid = int(callback.data.removeprefix("adm_dm_to_"))
+    target_user = await get_user(target_uid)
+    if not target_user:
+        await safe_send_message(bot, callback.from_user.id, "Пользователь не найден.")
+        return
+    await state.set_state(AdminStates.waiting_for_dm_text)
+    await state.update_data(dm_target_uid=target_uid)
+    await safe_send_message(
+        bot,
+        callback.from_user.id,
+        f"Напишите личное сообщение для <b>{esc(target_user.get('full_name') or '—')}</b> (ID: <code>{target_uid}</code>):",
+        reply_markup=build_cancel_only_keyboard("ru"),
+    )
+
+
+@router.message(AdminStates.waiting_for_dm_target)
+async def adm_dm_target(message: Message, state: FSMContext, bot: Bot) -> None:
+    assert message.from_user is not None
+    if not is_admin_authenticated(message.from_user.id):
+        return
+    if _is_cancel_cmd(message):
+        await state.clear()
+        await safe_send_message(bot, message.chat.id, "Отменено.", reply_markup=build_admin_panel_keyboard())
+        return
+    if not message.text or not message.text.strip().isdigit():
+        await safe_send_message(bot, message.chat.id, "Введите числовой Telegram ID пользователя:")
+        return
+    target_uid = int(message.text.strip())
+    target_user = await get_user(target_uid)
+    if not target_user:
+        await safe_send_message(bot, message.chat.id, "Пользователь с таким ID не найден в базе.")
+        return
+    await state.update_data(dm_target_uid=target_uid)
+    await state.set_state(AdminStates.waiting_for_dm_text)
+    await safe_send_message(
+        bot,
+        message.chat.id,
+        f"Введите текст сообщения для пользователя <code>{target_uid}</code> ({esc(target_user.get('full_name') or '—')}):",
+    )
+
+
+@router.message(AdminStates.waiting_for_dm_text)
+async def adm_dm_send_text(message: Message, state: FSMContext, bot: Bot) -> None:
+    assert message.from_user is not None
+    if not is_admin_authenticated(message.from_user.id):
+        return
+    if _is_cancel_cmd(message):
+        await state.clear()
+        await safe_send_message(bot, message.chat.id, "Отменено.", reply_markup=build_admin_panel_keyboard())
+        return
+    text_body = (message.text or "").strip()
+    if not text_body:
+        await safe_send_message(bot, message.chat.id, "Введите непустое сообщение.")
+        return
+    data = await state.get_data()
+    target_uid = int(data.get("dm_target_uid") or 0)
+    await state.clear()
+
+    delivered = await safe_send_message(
+        bot,
+        target_uid,
+        f"📩 <b>Сообщение от поддержки / администрации Yo'ldosh Taxi:</b>\n\n{esc(text_body)}",
+    )
+    status_msg = (
+        f"✅ Сообщение доставлено пользователю <code>{target_uid}</code>."
+        if delivered
+        else f"❌ Не удалось доставить сообщение пользователю <code>{target_uid}</code> (возможно, бот заблокирован)."
+    )
+    await safe_send_message(bot, message.chat.id, status_msg, reply_markup=build_admin_panel_keyboard())
 
 
 @router.callback_query(F.data == "adm_add_promo")
@@ -2656,27 +2908,6 @@ async def adm_broadcast_send(message: Message, state: FSMContext, bot: Bot) -> N
     )
 
 
-@router.callback_query(F.data == "adm_stats")
-async def cb_adm_stats(callback: CallbackQuery, bot: Bot) -> None:
-    await callback.answer()
-    assert callback.from_user is not None
-    if not is_admin_authenticated(callback.from_user.id):
-        return
-    u_row = await db_fetchone("SELECT COUNT(*) AS c FROM users WHERE is_deleted = 0")
-    d_row = await db_fetchone("SELECT COUNT(*) AS c FROM users WHERE role = 'driver' AND verified = 1 AND is_deleted = 0")
-    o_row = await db_fetchone("SELECT COUNT(*) AS c FROM orders")
-    c_row = await db_fetchone("SELECT COUNT(*) AS c, COALESCE(SUM(commission), 0) AS comm FROM orders WHERE status = 'completed'")
-    stats_text = (
-        "📊 <b>Статистика Yo'ldosh Taxi</b>\n"
-        f"Пользователей: <b>{(u_row or {}).get('c', 0)}</b>\n"
-        f"Верифицированных водителей: <b>{(d_row or {}).get('c', 0)}</b>\n"
-        f"Всего заказов: <b>{(o_row or {}).get('c', 0)}</b>\n"
-        f"Завершено поездок: <b>{(c_row or {}).get('c', 0)}</b>\n"
-        f"Сумма комиссий: <b>{float((c_row or {}).get('comm') or 0.0):,.0f} сум</b>"
-    )
-    await safe_send_message(bot, callback.from_user.id, stats_text)
-
-
 @router.callback_query(F.data == "adm_backup")
 async def cb_adm_backup(callback: CallbackQuery, bot: Bot) -> None:
     await callback.answer()
@@ -2684,7 +2915,7 @@ async def cb_adm_backup(callback: CallbackQuery, bot: Bot) -> None:
     if not is_admin_authenticated(callback.from_user.id):
         return
     sent = await send_db_backup_to_admin(bot, reason="кнопка админ-панели")
-    await safe_send_message(bot, callback.from_user.id, "✅ Бэкап отправлен." if sent else "❌ Ошибка бэкапа.")
+    await safe_send_message(bot, callback.from_user.id, "✅ Бэкап отправлен администратору." if sent else "❌ Ошибка бэкапа.")
 
 # ==============================================================================
 # 8. ФОНОВЫЕ ЗАДАЧИ, ВЕБ-СЕРВЕР AIOHTTP И ЗАПУСК
@@ -2709,22 +2940,25 @@ async def cleanup_stale_orders_loop(bot: Bot) -> None:
                 except Exception:
                     continue
                 if now_ts - created_ts >= PENDING_ORDER_TIMEOUT_SEC:
-                    def _cancel_one(oid: int = int(row["order_id"])) -> bool:
+                    oid = int(row["order_id"])
+
+                    def _cancel_one(target_oid: int = oid) -> bool:
                         with _connect_sync() as conn:
                             cur = conn.execute(
                                 "UPDATE orders SET status = 'cancelled', updated_at = ? WHERE order_id = ? AND status = 'pending'",
-                                (now_iso, oid),
+                                (now_iso, target_oid),
                             )
                             conn.commit()
                             return cur.rowcount > 0
 
                     if await asyncio.to_thread(_cancel_one):
+                        await release_promo_usage_for_order(oid)
                         pax = await get_user(int(row["passenger_id"]))
                         p_lang = get_lang(pax)
                         await safe_send_message(
                             bot,
                             int(row["passenger_id"]),
-                            tr(p_lang, "order_cancelled_by_passenger", order_id=row["order_id"]),
+                            tr(p_lang, "order_cancelled_by_passenger", order_id=oid),
                         )
         except asyncio.CancelledError:
             raise
@@ -2762,15 +2996,15 @@ async def start_health_server() -> web.AppRunner:
 
 async def register_bot_commands(bot: Bot) -> None:
     user_cmds = [
-        BotCommand(command="start", description="Запуск / Запуск бота"),
+        BotCommand(command="start", description="Запуск бота"),
         BotCommand(command="help", description="Справка"),
         BotCommand(command="cancel", description="Отменить текущее действие"),
+        BotCommand(command="admin", description="Вход в админ-панель"),
     ]
     await bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
 
     if ADMIN_ID > 0:
         admin_cmds = user_cmds + [
-            BotCommand(command="admin", description="Админ-панель"),
             BotCommand(command="backup", description="Бэкап базы данных"),
             BotCommand(command="restore", description="Восстановить БД из файла"),
         ]
